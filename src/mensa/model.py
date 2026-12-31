@@ -1,5 +1,4 @@
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 from typing import List, Tuple
 import torch.nn.utils as nn_utils
@@ -9,7 +8,7 @@ from tqdm import trange
 
 from mensa.loss import conditional_weibull_loss, conditional_weibull_loss_multi, trajectory_loss
 from mensa.mlp import MLP
-from mensa.utility import safe_exp, safe_log
+from mensa.utility import safe_log, weibull_terms
 
 def add_event_free_column(
     T: torch.Tensor,
@@ -405,26 +404,10 @@ class MENSA:
         s_risks : torch.Tensor, shape (N, K)
             Log-survival terms per risk.
         """
-        f_risks, s_risks = [], []
-        eps = 1e-12
-        ti = torch.clamp(ti.reshape(-1,1).expand(-1, self.model.n_dists), min=eps)
+        # All states share the same observed time for each subject.
+        times = ti.reshape(-1, 1).expand(-1, self.model.n_states)
+        return self.compute_risks_multi(params, times)
 
-        for i in range(self.model.n_states):
-            k = params[i][0]; b = params[i][1]
-            gate = nn.LogSoftmax(dim=1)(params[i][2])
-
-            ek = safe_exp(k); eb = safe_exp(b)
-            s = -(torch.pow(eb*ti, ek)) # log S mixture terms before logsumexp
-            f = k + b + ((ek - 1.0) * (b + safe_log(ti)))
-            f = f + s
-
-            s = torch.logsumexp(s + gate, dim=1)
-            f = torch.logsumexp(f + gate, dim=1)
-
-            f_risks.append(f); s_risks.append(s)
-
-        return torch.stack(f_risks, 1), torch.stack(s_risks, 1)
-            
     def compute_risks_multi(
         self,
         params: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
@@ -459,43 +442,19 @@ class MENSA:
             Log-survival terms per sample and event.
             Represents log S(t_e | x; θ_e) = log probability of *not* having event e by time t_e.
         """
-        f_risks = []
-        s_risks = []
-        eps = 1e-12
-        ti = torch.clamp(ti, min=eps)
+        f_risks, s_risks = [], []
+        ti = ti.clamp_min(1e-12)
+        for i, (k, b, logits) in enumerate(params):
+            t = ti[:, i:i + 1]  # Broadcast each state's time across its components.
+            shape, log_s = weibull_terms(t, k, b)
+            log_f = k + b + (shape - 1.0) * (b + safe_log(t)) + log_s
+            gate = torch.log_softmax(logits, dim=1)
+            f_risks.append(torch.logsumexp(log_f + gate, dim=1))
+            s_risks.append(torch.logsumexp(log_s + gate, dim=1))
 
-        for i in range(self.model.n_states):
-            # Expand per-event times to match mixture dimension
-            t_i = ti[:, i].reshape(-1, 1).expand(-1, self.model.n_dists)
+        return torch.stack(f_risks, dim=1), torch.stack(s_risks, dim=1)
 
-            k = params[i][0]
-            b = params[i][1]
-            gate_logits = params[i][2]
-
-            gate = nn.LogSoftmax(dim=1)(gate_logits)
-
-            # Safe exponentials
-            ek = safe_exp(k)
-            eb = safe_exp(b)
-
-            # Log-survival per mixture component
-            s_comp = -(torch.pow(eb * t_i, ek))
-
-            # Log-density per mixture component (before mixture aggregation)
-            f_comp = k + b + (ek - 1.0) * (b + safe_log(t_i))
-            f_comp = f_comp + s_comp
-
-            # Mixture aggregation in log-space
-            s = torch.logsumexp(s_comp + gate, dim=1)
-            f = torch.logsumexp(f_comp + gate, dim=1)
-
-            f_risks.append(f)
-            s_risks.append(s)
-
-        f = torch.stack(f_risks, dim=1)
-        s = torch.stack(s_risks, dim=1)
-        return f, s
-
+    @torch.no_grad()
     def predict_survival(
         self,
         x_test: torch.Tensor,
@@ -532,39 +491,17 @@ class MENSA:
         >>> surv.shape
         (num_samples, 100)
         """
-        t = list(time_bins.cpu().numpy())
-        params = self.model.forward(x_test)
-        
-        shape, scale, logits = params[risk][0], params[risk][1], params[risk][2]
-        k_ = shape
-        b_ = scale
+        k, b, logits = self.model(x_test)[risk]
+        gate = torch.log_softmax(logits, dim=1)
+        times = time_bins.to(device=logits.device, dtype=torch.float64)
+        survival = times.new_empty((k.size(0), times.numel()))
+        for i, t in enumerate(times.reshape(-1, 1)):
+            _, log_s = weibull_terms(t, k, b)
+            survival[:, i] = torch.logsumexp(log_s + gate, dim=1).exp()
 
-        squish = nn.LogSoftmax(dim=1)
-        logits = squish(logits)
-        
-        t_horz = torch.tensor(time_bins).double().to(logits.device)
-        t_horz = t_horz.repeat(shape.shape[0], 1)
-        
-        cdfs = []
-        for j in range(len(time_bins)):
+        survival[:, times == 0] = 1.0
+        return survival.cpu().numpy()
 
-            t = t_horz[:, j]
-            lcdfs = []
-
-            for g in range(self.model.n_dists):
-
-                k = k_[:, g]
-                b = b_[:, g]
-                s = - (torch.pow(torch.exp(b)*t, torch.exp(k)))
-                lcdfs.append(s)
-
-            lcdfs = torch.stack(lcdfs, dim=1)
-            lcdfs = lcdfs+logits
-            lcdfs = torch.logsumexp(lcdfs, dim=1)
-            cdfs.append(lcdfs.detach().cpu().numpy())
-        
-        return np.exp(np.array(cdfs)).T
-    
     def predict_cdf(
         self,
         x_test: torch.Tensor,
